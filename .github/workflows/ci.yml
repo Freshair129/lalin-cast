@@ -5,6 +5,9 @@ on:
   push:
     branches:
       - main
+  # Weekly: only `supply-chain` runs, so a new advisory shows up without a push.
+  schedule:
+    - cron: "17 3 * * 1"
 
 permissions:
   contents: read
@@ -12,15 +15,16 @@ permissions:
 jobs:
   checks:
     name: Lint and test
+    if: github.event_name != 'schedule'
     runs-on: windows-latest
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Set up Rust (stable, clippy + rustfmt)
+      - name: Set up Rust 1.96.0 (clippy + rustfmt)
         uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # v1
         with:
-          toolchain: stable
+          toolchain: "1.96.0"
           components: clippy, rustfmt
 
       - name: cargo fmt --check
@@ -29,19 +33,28 @@ jobs:
 
       - name: cargo clippy
         shell: pwsh
-        run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+        run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets --locked -- -D warnings
 
       - name: cargo test
         shell: pwsh
-        run: cargo test --manifest-path src-tauri/Cargo.toml
+        run: cargo test --manifest-path src-tauri/Cargo.toml --locked
 
       - name: cargo check
         shell: pwsh
-        run: cargo check --manifest-path src-tauri/Cargo.toml
+        run: cargo check --manifest-path src-tauri/Cargo.toml --locked
 
       - name: node --check injected.js
         shell: pwsh
         run: node --check src-tauri/injected.js
+
+      - name: node --check fallback/*.js
+        # bash runs with -e here, so the first file that fails stops the step.
+        shell: bash
+        run: for f in fallback/*.js; do node --check "$f"; done
+
+      - name: node --test
+        shell: pwsh
+        run: node --test src-tauri/injected.test.js fallback/settings.test.js fallback/setup.test.js fallback/status.test.js fallback/update.test.js
 
   smoke:
     name: Lifecycle CLI smoke (debug build)
@@ -57,14 +70,14 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Set up Rust (stable)
+      - name: Set up Rust 1.96.0
         uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # v1
         with:
-          toolchain: stable
+          toolchain: "1.96.0"
 
       - name: cargo build (debug)
         shell: pwsh
-        run: cargo build --manifest-path src-tauri/Cargo.toml
+        run: cargo build --manifest-path src-tauri/Cargo.toml --locked
 
       - name: Assert --version output
         shell: pwsh
@@ -223,6 +236,7 @@ jobs:
 
   arm64-check:
     name: ARM64 cross-compile check (experimental)
+    if: github.event_name != 'schedule'
     # Wave 4 U4 (docs/plans/W4_PLAYBACK_PLAN.md): confirms the ARM64 target
     # keeps compiling as the codebase changes, ahead of the experimental
     # ARM64 leg in release.yml. No ARM64 runner is used or needed — this only
@@ -235,10 +249,10 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Set up Rust (stable)
+      - name: Set up Rust 1.96.0
         uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # v1
         with:
-          toolchain: stable
+          toolchain: "1.96.0"
 
       - name: rustup target add aarch64-pc-windows-msvc
         shell: pwsh
@@ -246,7 +260,7 @@ jobs:
 
       - name: cargo check --target aarch64-pc-windows-msvc
         shell: pwsh
-        run: cargo check --manifest-path src-tauri/Cargo.toml --target aarch64-pc-windows-msvc
+        run: cargo check --manifest-path src-tauri/Cargo.toml --target aarch64-pc-windows-msvc --locked
 
   supply-chain:
     name: Supply-chain audit (cargo-deny)
@@ -270,6 +284,7 @@ jobs:
 
   notices:
     name: Third-party notices vs. Cargo.lock
+    if: github.event_name != 'schedule'
     # Wave 9 U3 (docs/plans/W9_SUPPORTABILITY_PLAN.md): tauri-plugin-store
     # 2.4.3 -> 2.4.5 (Dependabot, PR #6) landed on `main` without
     # THIRD_PARTY_NOTICES.md being updated to match, and nothing in CI
@@ -307,6 +322,7 @@ jobs:
 
   release-scripts:
     name: Release scripts self-test
+    if: github.event_name != 'schedule'
     # Wave 12 U2 (docs/plans/W12_RELEASE_ASSETS_PLAN.md, contract 7): scripts/release/** (contracts
     # 1-5, written in parallel by stream U1) is exercised end-to-end against its own fixtures on
     # every PR, independent of the Windows dry-run legs in release-dryrun.yml -- so a broken release
