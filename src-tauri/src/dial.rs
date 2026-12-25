@@ -603,10 +603,17 @@ fn start_generation(
         failure_tx: failure_tx.clone(),
         generation_id,
     };
+    let request_app = runtime.app.clone();
+    let emit_request: RequestEmitter = Arc::new(move |request: &DialRequest| {
+        request_app
+            .emit_to(MEDIA_LABEL, DIAL_EVENT, request)
+            .is_ok()
+    });
     let http_app = runtime.app.clone();
+    let http_log = move |message: &str| log::error(&http_app, "dial", message);
     let http = thread::Builder::new()
         .name("lalin-dial-http".to_owned())
-        .spawn(move || run_http(http_listener, http_app, http_state))
+        .spawn(move || run_http(http_listener, emit_request, http_log, http_state))
         .map_err(|error| format!("HTTP thread failed: {error}"))?;
 
     let ssdp_state = RuntimeState {
@@ -619,9 +626,10 @@ fn start_generation(
         generation_id,
     };
     let ssdp_app = runtime.app.clone();
+    let ssdp_log = move |message: &str| log::error(&ssdp_app, "dial", message);
     let ssdp = match thread::Builder::new()
         .name("lalin-dial-ssdp".to_owned())
-        .spawn(move || run_ssdp(ssdp_socket, ssdp_app, ssdp_state))
+        .spawn(move || run_ssdp(ssdp_socket, ssdp_log, ssdp_state))
     {
         Ok(thread) => thread,
         Err(error) => {
@@ -689,25 +697,31 @@ fn route(method: &str, path: &str) -> Route {
     }
 }
 
-fn run_http(listener: TcpListener, app: AppHandle, state: RuntimeState) {
+/// Hands one DIAL app request to the page and reports whether it was sent.
+/// Passed in (rather than an `AppHandle`) so the HTTP path can be tested
+/// over real sockets without a Tauri app.
+type RequestEmitter = Arc<dyn Fn(&DialRequest) -> bool + Send + Sync>;
+
+fn run_http(
+    listener: TcpListener,
+    emit_request: RequestEmitter,
+    log_error: impl Fn(&str),
+    state: RuntimeState,
+) {
     while !state.stop.load(Ordering::Relaxed) {
         match listener.accept() {
             Ok((mut stream, _)) => {
-                let app = app.clone();
+                let emit_request = emit_request.clone();
                 let state = state.clone();
                 let _ = thread::Builder::new()
                     .name("lalin-dial-http-request".to_owned())
-                    .spawn(move || handle_http(&mut stream, &app, &state));
+                    .spawn(move || handle_http(&mut stream, &emit_request, &state));
             }
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(50));
             }
             Err(error) => {
-                log::error(
-                    &app,
-                    "dial",
-                    &format!("Lalin Cast: DIAL HTTP accept failed: {error}"),
-                );
+                log_error(&format!("Lalin Cast: DIAL HTTP accept failed: {error}"));
                 let _ = state.failure_tx.send(ListenerFailure {
                     generation: state.generation_id,
                     kind: ListenerKind::Http,
@@ -719,7 +733,7 @@ fn run_http(listener: TcpListener, app: AppHandle, state: RuntimeState) {
     }
 }
 
-fn handle_http(stream: &mut TcpStream, app: &AppHandle, state: &RuntimeState) {
+fn handle_http(stream: &mut TcpStream, emit_request: &RequestEmitter, state: &RuntimeState) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let request = match read_http_request(stream) {
         Ok(request) => request,
@@ -759,7 +773,7 @@ fn handle_http(stream: &mut TcpStream, app: &AppHandle, state: &RuntimeState) {
                 write_empty_response(stream, 503);
                 return;
             }
-            if app.emit_to(MEDIA_LABEL, DIAL_EVENT, &dial_request).is_err() {
+            if !emit_request(&dial_request) {
                 release_response(&state.responses, &request_id);
                 write_empty_response(stream, 503);
                 return;
@@ -776,7 +790,7 @@ fn handle_http(stream: &mut TcpStream, app: &AppHandle, state: &RuntimeState) {
     }
 }
 
-fn run_ssdp(socket: UdpSocket, app: AppHandle, state: RuntimeState) {
+fn run_ssdp(socket: UdpSocket, log_error: impl Fn(&str), state: RuntimeState) {
     let mut buffer = [0_u8; 16 * 1024];
     while !state.stop.load(Ordering::Relaxed) {
         match socket.recv_from(&mut buffer) {
@@ -792,11 +806,7 @@ fn run_ssdp(socket: UdpSocket, app: AppHandle, state: RuntimeState) {
                     io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
                 ) => {}
             Err(error) => {
-                log::error(
-                    &app,
-                    "dial",
-                    &format!("Lalin Cast: DIAL SSDP receive failed: {error}"),
-                );
+                log_error(&format!("Lalin Cast: DIAL SSDP receive failed: {error}"));
                 let _ = state.failure_tx.send(ListenerFailure {
                     generation: state.generation_id,
                     kind: ListenerKind::Ssdp,
@@ -1051,7 +1061,14 @@ fn write_response(stream: &mut TcpStream, status: u16, headers: &[(String, Strin
 fn local_ipv4() -> io::Result<Ipv4Addr> {
     let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
     socket.connect((Ipv4Addr::new(224, 0, 0, 0), 80))?;
-    match socket.local_addr()?.ip() {
+    lan_address(socket.local_addr()?.ip())
+}
+
+/// Decides whether the address Windows picked can be advertised to phones.
+/// Kept separate from [`local_ipv4`] so it can be tested without depending
+/// on this machine's routes.
+fn lan_address(address: IpAddr) -> io::Result<Ipv4Addr> {
+    match address {
         IpAddr::V4(address) => Ok(address),
         IpAddr::V6(_) => Err(io::Error::new(
             io::ErrorKind::AddrNotAvailable,
