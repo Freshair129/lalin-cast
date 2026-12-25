@@ -22,6 +22,10 @@
 const assert = require("assert");
 const m = require("./injected.js");
 
+// A test that never settles lets Node exit before the summary runs; only the
+// summary may turn this into a success.
+process.exitCode = 1;
+
 // ---------------------------------------------------------------------------
 // Minimal stub DOM
 //
@@ -2649,6 +2653,229 @@ pending.push(
     down.preventDefault = () => { prevented = true; };
     win.dispatchEvent(down);
     assert.strictEqual(prevented, false);
+  }),
+);
+
+// ---------------------------------------------------------------------------
+// P06 — Thai keyboard layout (F9): `key` is a Thai character, `keyCode` is not
+// ---------------------------------------------------------------------------
+
+const watchingWin = () =>
+  createStubWin({ yt: { player: { utils: { videoElement_: { baseURI: "https://www.youtube.com/tv#/watch?v=abc" } } } } });
+
+pending.push(
+  test("keybindFor (Thai layout): letter shortcuts match on keyCode", () => {
+    const down = (fields) => m.keybindFor({ type: "keydown", ...fields });
+    assert.strictEqual(down({ key: "น", keyCode: 79, ctrlKey: true }), "open-settings");
+    assert.strictEqual(down({ key: "ฉ", keyCode: 67, ctrlKey: true, shiftKey: true }), "copy-url");
+    assert.strictEqual(down({ key: "?", keyCode: 77, ctrlKey: true, shiftKey: true }), "toggle-mini");
+    assert.strictEqual(down({ key: "แ", keyCode: 67 }), "toggle-captions");
+  }),
+);
+
+pending.push(
+  test("volumeActionFor (Thai layout): main-row =, - and M match on keyCode", () => {
+    const down = (key, keyCode) => m.volumeActionFor({ type: "keydown", key, keyCode });
+    assert.strictEqual(down("ช", 187), "volume-up");
+    assert.strictEqual(down("ข", 189), "volume-down");
+    assert.strictEqual(down("ท", 77), "mute");
+  }),
+);
+
+pending.push(
+  test("createKeybindHandler (Thai layout): passes keyCode on, and its synthetic captions key does not match again", () => {
+    const doc = createStubDoc({ bodyClasses: ["WEB_PAGE_TYPE_WATCH"] });
+    const win = createStubWin();
+    const synthetic = [];
+    let opened = 0;
+    // Registered first so stopImmediatePropagation below cannot hide events.
+    doc.addEventListener("keydown", (e) => { if (e.key === undefined) synthetic.push(e.keyCode); }, true);
+    m.createKeybindHandler(doc, win, { onOpenSettings: () => { opened += 1; } });
+
+    doc.dispatchEvent(keyEvent({ key: "น", keyCode: 79, ctrlKey: true }));
+    assert.strictEqual(opened, 1);
+    doc.dispatchEvent(keyEvent({ key: "แ", keyCode: 67 }));
+    assert.deepStrictEqual(synthetic, [67]);
+  }),
+);
+
+// ---------------------------------------------------------------------------
+// P06 — controller repeat and right stick (F10)
+// ---------------------------------------------------------------------------
+
+// A controller on manual timers: `tick()` fires every live timer once.
+function manualPad(initialPad) {
+  const state = { pad: initialPad };
+  const doc = createStubDoc();
+  const log = keyLog(doc);
+  const win = createStubWin({ navigator: { getGamepads: () => [state.pad] } });
+  const timers = new Map();
+  let nextId = 1;
+  win.setInterval = (cb) => { timers.set(nextId, cb); return nextId++; };
+  win.setTimeout = (cb) => {
+    const id = win.setInterval(() => { timers.delete(id); cb(); });
+    return id;
+  };
+  win.clearTimeout = win.clearInterval = (id) => { timers.delete(id); };
+  const controller = m.createGamepadController(doc, win, {});
+  controller.start();
+  return {
+    state,
+    win,
+    log,
+    frame: () => win.__rafCalls.shift()(),
+    tick: () => Array.from(timers.values()).forEach((cb) => cb()),
+  };
+}
+
+pending.push(
+  test("createGamepadController: losing window focus stops the repeat of a held button", () => {
+    const h = manualPad({ index: 0, ...gamepad([true]) });
+    h.frame();
+    h.tick(); // start delay -> repeat interval
+    h.win.dispatchEvent(new Event("blur"));
+    const before = h.log.length;
+    h.tick();
+    h.tick();
+    assert.strictEqual(h.log.length, before, "no keys after blur");
+  }),
+);
+
+pending.push(
+  test("createGamepadController: disconnecting a controller stops the repeat of a held button", () => {
+    const h = manualPad({ index: 0, ...gamepad([true]) });
+    h.frame();
+    h.tick();
+    h.state.pad = null;
+    h.frame();
+    const before = h.log.length;
+    h.tick();
+    h.tick();
+    assert.strictEqual(h.log.length, before, "no keys after disconnect");
+  }),
+);
+
+pending.push(
+  test("mapGamepadState: a standard-mapping pad uses axes 2 and 3 for the right stick", () => {
+    const codes = (axes) =>
+      m.mapGamepadState(null, { mapping: "standard", ...gamepad([], axes) }).events.map((e) => e.keyCode);
+    assert.deepStrictEqual(codes([0, 0, 1, 0]), [39]);
+    assert.deepStrictEqual(codes([0, 0, -1, 0]), [37]);
+    assert.deepStrictEqual(codes([0, 0, 0, 1]), [40]);
+    assert.deepStrictEqual(codes([0, 0, 0, -1]), [38]);
+  }),
+);
+
+// ---------------------------------------------------------------------------
+// P06 — the volume is saved and restored (F8)
+// ---------------------------------------------------------------------------
+
+function memoryStorage(initial) {
+  const data = Object.assign({}, initial);
+  return {
+    data,
+    getItem: (k) => (Object.prototype.hasOwnProperty.call(data, k) ? data[k] : null),
+    setItem: (k, v) => { data[k] = String(v); },
+  };
+}
+
+function volumeRig(storage, playerLevel) {
+  const player = {
+    level: playerLevel,
+    setVolume(v) { this.level = v; },
+    getVolume() { return this.level; },
+  };
+  const doc = createStubDoc({ querySelectorAllResults: { ".html5-video-player": [player] } });
+  const win = watchingWin();
+  win.localStorage = storage;
+  // Same call shape as boot(): no initialVolume.
+  const control = m.createVolumeControl(doc, { win });
+  m.createVolumeKeydownHandler(doc, win, control);
+  const press = (key) => doc.dispatchEvent(keyEvent({ key }));
+  const done = () => win.__timeoutCalls.forEach((c) => clearTimeout(c.id));
+  return { player, control, press, done };
+}
+
+pending.push(
+  test("volume: with nothing saved, the player's own level is kept, not reset to 100", () => {
+    const rig = volumeRig(memoryStorage(), 20);
+    rig.control.sync();
+    assert.strictEqual(rig.player.level, 20);
+    assert.strictEqual(rig.control.getVolume(), 20);
+  }),
+);
+
+pending.push(
+  test("volume: the first key press before any sync steps from the player's level", () => {
+    const rig = volumeRig(memoryStorage(), 20);
+    rig.press("+");
+    assert.strictEqual(rig.player.level, 25);
+    rig.done();
+  }),
+);
+
+pending.push(
+  test("volume: a level set by key is saved and restored by the next page load", () => {
+    const storage = memoryStorage();
+    const first = volumeRig(storage, 40);
+    first.press("-");
+    first.done();
+
+    const second = volumeRig(storage, 100);
+    second.control.sync();
+    assert.strictEqual(second.player.level, 35);
+    assert.strictEqual(second.control.getVolume(), 35);
+  }),
+);
+
+pending.push(
+  test("volume: after a restore, a change made elsewhere is adopted, not overridden, and saved", () => {
+    const storage = memoryStorage({ "lalin-cast-volume": "30" });
+    const rig = volumeRig(storage, 100);
+    rig.control.sync();
+    assert.strictEqual(rig.player.level, 30);
+    rig.player.level = 70; // phone remote or the player's own control
+    rig.control.sync();
+    rig.control.sync();
+    assert.strictEqual(rig.player.level, 70);
+    assert.strictEqual(storage.data["lalin-cast-volume"], "70");
+  }),
+);
+
+pending.push(
+  test("volume: broken or unavailable storage does not break the control", () => {
+    const junk = volumeRig(memoryStorage({ "lalin-cast-volume": "loud" }), 20);
+    junk.control.sync();
+    assert.strictEqual(junk.player.level, 20);
+
+    const throwing = volumeRig({ getItem() { throw new Error("denied"); }, setItem() { throw new Error("full"); } }, 20);
+    throwing.press("+");
+    assert.strictEqual(throwing.player.level, 25);
+    throwing.done();
+  }),
+);
+
+// ---------------------------------------------------------------------------
+// P06 — the speed indicator is visible (F11)
+// ---------------------------------------------------------------------------
+
+pending.push(
+  test("createSpeedOsd.show(): sets display 'block', which overrides the stylesheet's 'none'", () => {
+    const doc = createStubDoc();
+    const win = createStubWin();
+    m.createSpeedOsd(doc, win).show(1.25);
+    assert.strictEqual(doc.getElementById(m.SPEED_OSD_ID).style.display, "block");
+    win.__timeoutCalls.forEach((c) => clearTimeout(c.id));
+  }),
+);
+
+// ---------------------------------------------------------------------------
+// P06 — an unfinished test fails the run (TS-04)
+// ---------------------------------------------------------------------------
+
+pending.push(
+  test("runner: the exit code is 1 until the summary has been reached", () => {
+    assert.strictEqual(process.exitCode, 1);
   }),
 );
 
