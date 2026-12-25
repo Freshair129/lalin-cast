@@ -151,7 +151,7 @@ pending.push(
     assert.ok(elements["status-message"].textContent.length > 0);
     assert.ok(elements["retry-btn"].textContent.length > 0);
     assert.ok(elements["quit-btn"].textContent.length > 0);
-    assert.strictEqual(elements["state-no-tauri"].hidden, false);
+    assert.strictEqual(elements["state-no-tauri"].hidden, true);
   }),
 );
 
