@@ -638,13 +638,22 @@
   const STEAM_GAMEPAD_ID_SUFFIX = "(STANDARD GAMEPAD Vendor: 28de Product: 11ff)";
 
   // Axis index -> { positive, negative } direction code. Left stick is axes
-  // 0/1, right stick is axes 3/4 (axis 2 is intentionally skipped, matching
-  // upstream — most gamepads report a trigger there instead of a stick).
+  // 0/1. For pads without the "standard" mapping, right stick is axes 3/4
+  // (axis 2 is intentionally skipped, matching upstream — such gamepads often
+  // report a trigger there instead of a stick).
   const GAMEPAD_AXIS_CODES = Object.freeze({
     0: { positive: 1013, negative: 1011 },
     1: { positive: 1014, negative: 1012 },
     3: { positive: 1017, negative: 1015 },
     4: { positive: 1018, negative: 1016 }
+  });
+
+  // A pad reporting `mapping: "standard"` has its right stick on axes 2/3.
+  const GAMEPAD_STANDARD_AXIS_CODES = Object.freeze({
+    0: GAMEPAD_AXIS_CODES[0],
+    1: GAMEPAD_AXIS_CODES[1],
+    2: GAMEPAD_AXIS_CODES[3],
+    3: GAMEPAD_AXIS_CODES[4]
   });
 
   // Diffs one gamepad's raw button/axis state against the previous poll and
@@ -672,9 +681,10 @@
     }
 
     const axisList = gamepad && Array.isArray(gamepad.axes) ? gamepad.axes : [];
-    Object.keys(GAMEPAD_AXIS_CODES).forEach((axisKey) => {
+    const axisCodes = gamepad && gamepad.mapping === "standard" ? GAMEPAD_STANDARD_AXIS_CODES : GAMEPAD_AXIS_CODES;
+    Object.keys(axisCodes).forEach((axisKey) => {
       const axisIndex = Number(axisKey);
-      const mapping = GAMEPAD_AXIS_CODES[axisIndex];
+      const mapping = axisCodes[axisIndex];
       const value = typeof axisList[axisIndex] === "number" ? axisList[axisIndex] : 0;
 
       let code = null;
@@ -735,7 +745,9 @@
 
     let focused = true;
     win.addEventListener("focus", () => { focused = true; });
-    win.addEventListener("blur", () => { focused = false; });
+    // The release of a held button is dropped while unfocused (see dispatch),
+    // so the repeat has to stop here.
+    win.addEventListener("blur", () => { focused = false; stopRepeat(); });
 
     const padStates = {};
     let frameHandle = null;
@@ -788,7 +800,10 @@
         result.events.forEach(dispatch);
       });
       Object.keys(padStates).forEach((index) => {
-        if (!seen[index]) delete padStates[index];
+        if (seen[index]) return;
+        delete padStates[index];
+        // A disconnected pad never reports the release.
+        stopRepeat();
       });
       frameHandle = win.requestAnimationFrame(poll);
     };
@@ -873,7 +888,13 @@
 
     const key = typeof input.key === "string" ? input.key : "";
     const code = typeof input.code === "string" ? input.code : "";
-    const lower = key.toLowerCase();
+    // Letters come from `keyCode` first: under a Thai layout `key` is a Thai
+    // character while `keyCode` stays the Latin letter's. Events with no `key`
+    // are our own synthetic dispatches (e.g. captions, 67) and must not match.
+    const keyCode = input.keyCode;
+    const lower = key && keyCode >= 65 && keyCode <= 90
+      ? String.fromCharCode(keyCode).toLowerCase()
+      : key.toLowerCase();
     const ctrl = Boolean(input.ctrlKey);
     const shift = Boolean(input.shiftKey);
     const meta = Boolean(input.metaKey);
@@ -1048,6 +1069,7 @@
         type: "keydown",
         key: e.key,
         code: e.code,
+        keyCode: e.keyCode,
         ctrlKey: e.ctrlKey,
         shiftKey: e.shiftKey,
         altKey: e.altKey,
@@ -1142,6 +1164,7 @@
   const VOLUME_STEP = 5;
   const VOLUME_HIDE_DELAY_MS = 1500;
   const VOLUME_SYNC_INTERVAL_MS = 100;
+  const VOLUME_STORAGE_KEY = "lalin-cast-volume";
 
   const VOLUME_OSD_CSS = `
 #${VOLUME_OSD_ID} {
@@ -1175,17 +1198,20 @@
     return Math.min(100, Math.max(0, Math.round(num)));
   };
 
-  // Matches a keydown to a volume action. Deliberately checks `.key` first
-  // and falls back to `.keyCode`, exactly like upstream's
-  // `const key = e.key || e.keyCode`, so it also matches the synthetic
-  // (`.key`-less) events the controller section dispatches for the
-  // Select/Start/L3 buttons. No modifier gating, matching upstream.
+  // Matches a keydown to a volume action. Checks `.keyCode` first, so the
+  // main-row keys work under a Thai layout and the synthetic (`.key`-less)
+  // events the controller section dispatches for Select/Start/L3 match; falls
+  // back to `.key` (numpad +/- has other keyCodes). No modifier gating,
+  // matching upstream.
   const volumeActionFor = (input) => {
     if (!input || input.type !== "keydown") return null;
-    const token = (typeof input.key === "string" && input.key.length > 0) ? input.key : input.keyCode;
-    if (token === "+" || token === "=" || token === 187) return "volume-up";
-    if (token === "-" || token === 189) return "volume-down";
-    if (token === "m" || token === "M" || token === 77) return "mute";
+    const { key, keyCode } = input;
+    if (keyCode === 187) return "volume-up";
+    if (keyCode === 189) return "volume-down";
+    if (keyCode === 77) return "mute";
+    if (key === "+" || key === "=") return "volume-up";
+    if (key === "-") return "volume-down";
+    if (key === "m" || key === "M") return "mute";
     return null;
   };
 
@@ -1212,7 +1238,28 @@
     });
     const timerWin = opts.win || (typeof window !== "undefined" ? window : null);
 
-    let volume = clampVolume(typeof opts.initialVolume === "number" ? opts.initialVolume : 100);
+    // Storage may be missing or throw (blocked, full): the level then simply
+    // is not remembered.
+    const loadVolume = () => {
+      try {
+        const saved = timerWin.localStorage.getItem(VOLUME_STORAGE_KEY);
+        return /^\d{1,3}$/.test(saved) ? clampVolume(saved) : null;
+      } catch {
+        return null;
+      }
+    };
+    const saveVolume = () => {
+      try {
+        timerWin.localStorage.setItem(VOLUME_STORAGE_KEY, String(volume));
+      } catch {
+        // Not remembered; nothing else to do.
+      }
+    };
+
+    // null until known: with nothing saved, the first player's level is
+    // adopted rather than overwritten.
+    let volume = typeof opts.initialVolume === "number" ? clampVolume(opts.initialVolume) : loadVolume();
+    const currentVolume = () => (volume === null ? 100 : volume);
     let muted = false;
     let hideTimer = null;
     let elements = null;
@@ -1260,11 +1307,11 @@
     const show = () => {
       ensureStyle();
       const els = ensureOsd();
-      const shown = muted ? 0 : volume;
+      const shown = muted ? 0 : currentVolume();
       if (els.bar) els.bar.style.width = `${shown}%`;
       if (els.text) els.text.textContent = `${shown}%`;
       if (els.icon) {
-        const level = muted || volume === 0 ? "is-muted" : volume <= 50 ? "is-low" : "is-high";
+        const level = muted || shown === 0 ? "is-muted" : shown <= 50 ? "is-low" : "is-high";
         els.icon.className = `${VOLUME_ICON_CLASS} ${level}`;
       }
       if (els.osd.classList) els.osd.classList.add(VOLUME_VISIBLE_CLASS);
@@ -1287,22 +1334,44 @@
       players.forEach((player) => {
         if (!player || typeof player.setVolume !== "function") return;
         const seen = initializedPlayers ? initializedPlayers.has(player) : false;
-        if (force || !seen) {
-          player.setVolume(muted ? 0 : volume);
+        if (!force && !seen && volume === null) {
+          const own = typeof player.getVolume === "function" ? Number(player.getVolume()) : NaN;
+          if (!Number.isFinite(own)) return;
+          volume = clampVolume(own);
+          if (initializedPlayers) initializedPlayers.add(player);
+        } else if (force || !seen) {
+          player.setVolume(muted ? 0 : currentVolume());
           if (initializedPlayers) initializedPlayers.add(player);
         } else if (!muted && typeof player.getVolume === "function") {
           const external = Number(player.getVolume());
-          if (Number.isFinite(external) && external !== volume) volume = clampVolume(external);
+          if (Number.isFinite(external) && external !== volume) {
+            volume = clampVolume(external);
+            saveVolume();
+          }
         }
       });
     };
 
+    const step = (delta) => {
+      if (volume === null) applyToPlayers(false); // adopt the player's level first
+      volume = clampVolume(currentVolume() + delta);
+      saveVolume();
+      muted = false;
+      show();
+      applyToPlayers(true);
+    };
+
     return {
-      increase() { volume = clampVolume(volume + VOLUME_STEP); muted = false; show(); applyToPlayers(true); },
-      decrease() { volume = clampVolume(volume - VOLUME_STEP); muted = false; show(); applyToPlayers(true); },
-      toggleMute() { muted = !muted; show(); applyToPlayers(true); },
+      increase() { step(VOLUME_STEP); },
+      decrease() { step(-VOLUME_STEP); },
+      toggleMute() {
+        if (volume === null) applyToPlayers(false);
+        muted = !muted;
+        show();
+        applyToPlayers(true);
+      },
       sync() { applyToPlayers(false); },
-      getVolume() { return volume; },
+      getVolume() { return currentVolume(); },
       isMuted() { return muted; }
     };
   };
@@ -2221,7 +2290,8 @@ html[data-lalin-hide-guide-tabs="true"] .${HIDE_GUIDE_TAB_CLASS} { display: none
       show(rate) {
         const el = ensureElement();
         el.textContent = formatRate(rate);
-        if (el.style) el.style.display = "";
+        // "" would fall back to the stylesheet's `display: none`.
+        if (el.style) el.style.display = "block";
         if (hideTimer !== null && typeof win.clearTimeout === "function") {
           win.clearTimeout(hideTimer);
           hideTimer = null;
