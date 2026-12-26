@@ -167,8 +167,16 @@ pub fn setup_open_network_settings(window: Window) -> Result<(), String> {
             "setup_open_network_settings is only available from the setup window".to_owned(),
         );
     }
-    std::process::Command::new("cmd")
-        .args(["/c", "start", "", NETWORK_SETTINGS_URI])
+    let mut command = std::process::Command::new("cmd");
+    command.args(["/c", "start", "", NETWORK_SETTINGS_URI]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // CREATE_NO_WINDOW.
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
         .spawn()
         .map(|_| ())
         .map_err(|error| format!("could not open network settings: {error}"))

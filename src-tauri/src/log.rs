@@ -208,8 +208,8 @@ pub fn current_size_kib(app: &AppHandle) -> u64 {
     (size + 512) / 1024
 }
 
-/// Opens `<app_local_data_dir>/logs` in Explorer, exactly like
-/// `setup::setup_open_network_settings`'s fixed-target pattern: label-
+/// Opens `<app_local_data_dir>/logs` in Explorer, with the same fixed-target
+/// pattern as `setup::setup_open_network_settings`: label-
 /// guarded to the settings window, and the folder is always
 /// [`log_dir`] — never anything the page could supply as an argument.
 #[tauri::command]
@@ -224,9 +224,20 @@ pub fn settings_open_log_folder(window: Window) -> Result<(), String> {
     // Best-effort: a user clicking this before anything was ever logged
     // this run should still get a folder to look at, not an error.
     let _ = fs::create_dir_all(&dir);
-    std::process::Command::new("cmd")
-        .args(["/c", "start", ""])
-        .arg(&dir)
+    let mut command = std::process::Command::new("explorer.exe");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // Explorer splits its command line at commas, and `arg` only adds
+        // quotes around whitespace, so quote the folder explicitly.
+        let mut quoted = std::ffi::OsString::from("\"");
+        quoted.push(&dir);
+        quoted.push("\"");
+        command.raw_arg(quoted);
+    }
+    #[cfg(not(windows))]
+    command.arg(&dir);
+    command
         .spawn()
         .map(|_| ())
         .map_err(|error| format!("could not open the log folder: {error}"))

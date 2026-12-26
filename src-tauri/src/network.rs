@@ -22,9 +22,12 @@ use serde::{Deserialize, Serialize};
 #[cfg(windows)]
 const POWERSHELL_TIMEOUT: Duration = Duration::from_secs(5);
 /// Fixed, argument-free PowerShell invocation: no input from the page or
-/// any other caller ever reaches this command line.
+/// any other caller ever reaches this command line. Both enum properties are
+/// cast to `[string]` because Windows PowerShell 5.1 otherwise writes them as
+/// numbers, and stdout is forced to UTF-8 so a non-ASCII interface name
+/// survives.
 #[cfg(windows)]
-const POWERSHELL_COMMAND: &str = "Get-NetConnectionProfile | Select-Object InterfaceAlias,NetworkCategory,IPv4Connectivity | ConvertTo-Json -Compress";
+const POWERSHELL_COMMAND: &str = "[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false; Get-NetConnectionProfile | Select-Object InterfaceAlias,@{Name='NetworkCategory';Expression={[string]$_.NetworkCategory}},@{Name='IPv4Connectivity';Expression={[string]$_.IPv4Connectivity}} | ConvertTo-Json -Compress";
 
 /// Serializes with no rename (plain Rust identifiers: `"Private"`,
 /// `"Public"`, `"DomainAuthenticated"`, `"Unknown"`) to match the
@@ -134,6 +137,10 @@ pub fn parse_network_profiles(json: &str) -> NetworkProfile {
 /// has to handle separately.
 #[cfg(windows)]
 pub fn detect_network_profile() -> NetworkProfile {
+    use std::os::windows::process::CommandExt;
+    // CREATE_NO_WINDOW.
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
     let (tx, rx) = mpsc::channel();
     let spawned = thread::Builder::new()
         .name("lalin-cast-network-profile".to_owned())
@@ -148,6 +155,7 @@ pub fn detect_network_profile() -> NetworkProfile {
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW)
                 .output();
             let _ = tx.send(output);
         });
@@ -171,6 +179,22 @@ pub fn detect_network_profile() -> NetworkProfile {
 #[cfg(test)]
 mod tests {
     use super::{parse_network_profiles, NetworkCategory};
+
+    #[cfg(windows)]
+    #[test]
+    fn powershell_command_emits_both_enum_fields_as_utf8_strings() {
+        // Windows PowerShell 5.1 writes enum properties as numbers in JSON,
+        // which the parser rejects, so both must be cast before conversion.
+        for field in ["NetworkCategory", "IPv4Connectivity"] {
+            let cast = format!("@{{Name='{field}';Expression={{[string]$_.{field}}}}}");
+            assert!(
+                super::POWERSHELL_COMMAND.contains(&cast),
+                "{field} is not cast to [string]"
+            );
+        }
+        assert!(super::POWERSHELL_COMMAND.contains("[Console]::OutputEncoding"));
+        assert!(super::POWERSHELL_COMMAND.contains("UTF8Encoding"));
+    }
 
     #[test]
     fn parses_a_single_object_with_internet_connectivity() {
