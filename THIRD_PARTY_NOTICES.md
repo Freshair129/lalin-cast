@@ -110,7 +110,7 @@ crate name then version.
 | 7 | [arbitrary](https://github.com/rust-fuzz/arbitrary/) | 1.4.2 | `MIT OR Apache-2.0` |
 | 8 | [async-broadcast](https://github.com/smol-rs/async-broadcast) | 0.7.2 | `MIT OR Apache-2.0` |
 | 9 | [async-channel](https://github.com/smol-rs/async-channel) | 2.5.0 | `Apache-2.0 OR MIT` |
-| 10 | [async-executor](https://github.com/smol-rs/async-executor) | 1.14.0 | `Apache-2.0 OR MIT` |
+| 10 | [async-executor](https://github.com/smol-rs/async-executor) | 1.14.1 | `Apache-2.0 OR MIT` |
 | 11 | [async-io](https://github.com/smol-rs/async-io) | 2.6.0 | `Apache-2.0 OR MIT` |
 | 12 | [async-lock](https://github.com/smol-rs/async-lock) | 3.4.2 | `Apache-2.0 OR MIT` |
 | 13 | [async-process](https://github.com/smol-rs/async-process) | 2.5.0 | `Apache-2.0 OR MIT` |
@@ -155,7 +155,7 @@ crate name then version.
 | 52 | [concurrent-queue](https://github.com/smol-rs/concurrent-queue) | 2.5.0 | `Apache-2.0 OR MIT` |
 | 53 | [const-random](https://github.com/tkaitchuck/constrandom) | 0.1.18 | `MIT OR Apache-2.0` |
 | 54 | [const-random-macro](https://github.com/tkaitchuck/constrandom) | 0.1.16 | `MIT OR Apache-2.0` |
-| 55 | [cookie](https://github.com/SergioBenitez/cookie-rs) | 0.18.2 | `MIT OR Apache-2.0` |
+| 55 | [cookie](https://github.com/SergioBenitez/cookie-rs) | 0.18.4 | `MIT OR Apache-2.0` |
 | 56 | [core-foundation](https://github.com/servo/core-foundation-rs) | 0.9.4 | `MIT OR Apache-2.0` |
 | 57 | [core-foundation](https://github.com/servo/core-foundation-rs) | 0.10.1 | `MIT OR Apache-2.0` |
 | 58 | [core-foundation-sys](https://github.com/servo/core-foundation-rs) | 0.8.7 | `MIT OR Apache-2.0` |
@@ -219,7 +219,7 @@ crate name then version.
 | 116 | [foreign-types](https://github.com/sfackler/foreign-types) | 0.5.0 | `MIT/Apache-2.0` |
 | 117 | [foreign-types-macros](https://github.com/sfackler/foreign-types) | 0.2.4 | `MIT/Apache-2.0` |
 | 118 | [foreign-types-shared](https://github.com/sfackler/foreign-types) | 0.3.1 | `MIT/Apache-2.0` |
-| 119 | [form_urlencoded](https://github.com/servo/rust-url) | 1.2.2 | `MIT OR Apache-2.0` |
+| 119 | [form_urlencoded](https://github.com/servo/rust-url) | 1.2.3 | `MIT OR Apache-2.0` |
 | 120 | [futures-channel](https://github.com/rust-lang/futures-rs) | 0.3.34 | `MIT OR Apache-2.0` |
 | 121 | [futures-core](https://github.com/rust-lang/futures-rs) | 0.3.34 | `MIT OR Apache-2.0` |
 | 122 | [futures-executor](https://github.com/rust-lang/futures-rs) | 0.3.34 | `MIT OR Apache-2.0` |
@@ -362,7 +362,7 @@ crate name then version.
 | 259 | [phf_generator](https://github.com/rust-phf/rust-phf) | 0.13.1 | `MIT` |
 | 260 | [phf_macros](https://github.com/rust-phf/rust-phf) | 0.13.1 | `MIT` |
 | 261 | [phf_shared](https://github.com/rust-phf/rust-phf) | 0.13.1 | `MIT` |
-| 262 | [pin-project-lite](https://github.com/taiki-e/pin-project-lite) | 0.2.17 | `Apache-2.0 OR MIT` |
+| 262 | [pin-project-lite](https://github.com/taiki-e/pin-project-lite) | 0.2.19 | `Apache-2.0 OR MIT` |
 | 263 | [piper](https://github.com/smol-rs/piper) | 0.2.5 | `MIT OR Apache-2.0` |
 | 264 | [pkg-config](https://github.com/rust-lang/pkg-config-rs) | 0.3.34 | `MIT OR Apache-2.0` |
 | 265 | [plist](https://github.com/ebarnard/rust-plist/) | 1.10.1 | `MIT` |
@@ -398,12 +398,12 @@ crate name then version.
 | 295 | [rustc-hash](https://github.com/rust-lang/rustc-hash) | 2.1.3 | `Apache-2.0 OR MIT` |
 | 296 | [rustc_version](https://github.com/djc/rustc-version-rs) | 0.4.1 | `MIT OR Apache-2.0` |
 | 297 | [rustix](https://github.com/bytecodealliance/rustix) | 1.1.4 | `Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT` |
-| 298 | [rustls](https://github.com/rustls/rustls) | 0.23.45 | `Apache-2.0 OR ISC OR MIT` |
+| 298 | [rustls](https://github.com/rustls/rustls) | 0.23.49 | `Apache-2.0 OR ISC OR MIT` |
 | 299 | [rustls-native-certs](https://github.com/rustls/rustls-native-certs) | 0.8.4 | `Apache-2.0 OR ISC OR MIT` |
 | 300 | [rustls-pki-types](https://github.com/rustls/pki-types) | 1.15.1 | `MIT OR Apache-2.0` |
 | 301 | [rustls-platform-verifier](https://github.com/rustls/rustls-platform-verifier) | 0.7.0 | `MIT OR Apache-2.0` |
 | 302 | [rustls-platform-verifier-android](https://github.com/rustls/rustls-platform-verifier) | 0.1.1 | `MIT OR Apache-2.0` |
-| 303 | [rustls-webpki](https://github.com/rustls/webpki) | 0.103.15 | `ISC` |
+| 303 | [rustls-webpki](https://github.com/rustls/webpki) | 0.103.17 | `ISC` |
 | 304 | [rustversion](https://github.com/dtolnay/rustversion) | 1.0.23 | `MIT OR Apache-2.0` |
 | 305 | [same-file](https://github.com/BurntSushi/same-file) | 1.0.6 | `Unlicense/MIT` |
 | 306 | [schannel](https://github.com/steffengy/schannel-rs) | 0.1.29 | `MIT` |
@@ -416,12 +416,12 @@ crate name then version.
 | 313 | [security-framework-sys](https://github.com/kornelski/rust-security-framework) | 2.17.0 | `MIT OR Apache-2.0` |
 | 314 | [selectors](https://github.com/servo/stylo) | 0.36.1 | `MPL-2.0` |
 | 315 | [semver](https://github.com/dtolnay/semver) | 1.0.28 | `MIT OR Apache-2.0` |
-| 316 | [serde](https://github.com/serde-rs/serde) | 1.0.229 | `MIT OR Apache-2.0` |
+| 316 | [serde](https://github.com/serde-rs/serde) | 1.0.230 | `MIT OR Apache-2.0` |
 | 317 | [serde-untagged](https://github.com/dtolnay/serde-untagged) | 0.1.9 | `MIT OR Apache-2.0` |
-| 318 | [serde_core](https://github.com/serde-rs/serde) | 1.0.229 | `MIT OR Apache-2.0` |
-| 319 | [serde_derive](https://github.com/serde-rs/serde) | 1.0.229 | `MIT OR Apache-2.0` |
+| 318 | [serde_core](https://github.com/serde-rs/serde) | 1.0.230 | `MIT OR Apache-2.0` |
+| 319 | [serde_derive](https://github.com/serde-rs/serde) | 1.0.230 | `MIT OR Apache-2.0` |
 | 320 | [serde_derive_internals](https://github.com/serde-rs/serde) | 0.29.1 | `MIT OR Apache-2.0` |
-| 321 | [serde_json](https://github.com/serde-rs/json) | 1.0.151 | `MIT OR Apache-2.0` |
+| 321 | [serde_json](https://github.com/serde-rs/json) | 1.0.157 | `MIT OR Apache-2.0` |
 | 322 | [serde_repr](https://github.com/dtolnay/serde-repr) | 0.1.21 | `MIT OR Apache-2.0` |
 | 323 | [serde_spanned](https://github.com/toml-rs/toml) | 0.6.9 | `MIT OR Apache-2.0` |
 | 324 | [serde_spanned](https://github.com/toml-rs/toml) | 1.1.1 | `MIT OR Apache-2.0` |
@@ -521,7 +521,7 @@ crate name then version.
 | 418 | [unicode-ident](https://github.com/dtolnay/unicode-ident) | 1.0.26 | `(MIT OR Apache-2.0) AND Unicode-3.0` |
 | 419 | [unicode-segmentation](https://github.com/unicode-rs/unicode-segmentation) | 1.13.3 | `MIT OR Apache-2.0` |
 | 420 | [untrusted](https://github.com/briansmith/untrusted) | 0.9.0 | `ISC` |
-| 421 | [url](https://github.com/servo/rust-url) | 2.5.8 | `MIT OR Apache-2.0` |
+| 421 | [url](https://github.com/servo/rust-url) | 2.5.9 | `MIT OR Apache-2.0` |
 | 422 | [urlpattern](https://github.com/denoland/rust-urlpattern) | 0.3.0 | `MIT` |
 | 423 | [utf8_iter](https://github.com/hsivonen/utf8_iter) | 1.0.4 | `Apache-2.0 OR MIT` |
 | 424 | [uuid](https://github.com/uuid-rs/uuid) | 1.26.1 | `Apache-2.0 OR MIT` |
@@ -543,7 +543,7 @@ crate name then version.
 | 440 | [web_atoms](https://github.com/servo/html5ever) | 0.2.6 | `MIT OR Apache-2.0` |
 | 441 | [webkit2gtk](https://github.com/tauri-apps/webkit2gtk-rs) | 2.0.2 | `MIT` |
 | 442 | [webkit2gtk-sys](https://github.com/tauri-apps/webkit2gtk-rs) | 2.0.2 | `MIT` |
-| 443 | [webpki-root-certs](https://github.com/rustls/webpki-roots) | 1.0.9 | `CDLA-Permissive-2.0` |
+| 443 | [webpki-root-certs](https://github.com/rustls/webpki-roots) | 1.0.12 | `CDLA-Permissive-2.0` |
 | 444 | [webview2-com](https://github.com/wravery/webview2-rs) | 0.38.2 | `MIT` |
 | 445 | [webview2-com-macros](https://github.com/wravery/webview2-rs) | 0.8.1 | `MIT` |
 | 446 | [webview2-com-sys](https://github.com/wravery/webview2-rs) | 0.38.2 | `MIT` |
@@ -612,7 +612,7 @@ crate name then version.
 | 509 | [x11-dl](https://github.com/AltF02/x11-rs.git) | 2.21.0 | `MIT` |
 | 510 | [xattr](https://github.com/Stebalien/xattr) | 1.6.1 | `MIT OR Apache-2.0` |
 | 511 | [yoke](https://github.com/unicode-org/icu4x) | 0.8.3 | `Unicode-3.0` |
-| 512 | [yoke-derive](https://github.com/unicode-org/icu4x) | 0.8.3 | `Unicode-3.0` |
+| 512 | [yoke-derive](https://github.com/unicode-org/icu4x) | 0.8.4 | `Unicode-3.0` |
 | 513 | [zbus](https://github.com/z-galaxy/zbus/) | 5.19.0 | `MIT` |
 | 514 | [zbus_macros](https://github.com/z-galaxy/zbus/) | 5.19.0 | `MIT` |
 | 515 | [zbus_names](https://github.com/z-galaxy/zbus/) | 4.3.4 | `MIT` |
