@@ -21,10 +21,10 @@ name: Release dry run (unsigned)
 # evidence (README + source at the pinned tauri-action SHA) behind the choices below:
 #   1. tauri-action locates the Tauri CLI via `hasDependency('@tauri-apps/cli', projectPath)`, which
 #      reads `package.json` at `projectPath` (src/utils.ts, src/runner.ts). This repository's root has
-#      no `package.json`, so `hasDependency` returns a falsy value, `getRunner()` falls through to
-#      `npm install -g @tauri-apps/cli@v2` and returns `new Runner('tauri')` — the action installs the
-#      CLI globally via npm and then runs the bare `tauri` binary directly, not `npm run tauri` /
-#      `yarn tauri` / etc.
+#      no `package.json`, so left alone `getRunner()` would run `npm install -g @tauri-apps/cli@v2`
+#      and take whatever 2.x is newest. Instead, both workflows install one exact CLI version first
+#      and pass `tauriScript: tauri`, which makes `getRunner()` skip that and run the bare `tauri`
+#      binary on PATH (src/runner.ts).
 #   2. Per the README ("If you only want to build the app without having the action upload any
 #      assets... simply omit `tagName`, `releaseName` and `releaseId`") and confirmed in src/index.ts:
 #      when none of `releaseId`/`tagName` end up set, the action logs "No releaseId or tagName
@@ -52,12 +52,14 @@ on:
 permissions:
   contents: read
 
+env:
+  # Must equal TAURI_CLI_VERSION in release.yml.
+  TAURI_CLI_VERSION: "2.11.5"
+
 jobs:
   dry-run:
     name: Build unsigned installer (x64 dry run, no release)
-    # x86_64-pc-windows-msvc only — matches release.yml's stable (non-experimental) leg. release.yml's
-    # arm64 leg is `experimental: true` and out of scope for this rehearsal (see the plan, "Out of
-    # scope / wave 11").
+    # x86_64-pc-windows-msvc only — matches release.yml's only leg.
     runs-on: windows-latest
     steps:
       - name: Checkout
@@ -66,7 +68,7 @@ jobs:
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # v1
         with:
-          toolchain: stable
+          toolchain: 1.96.0
 
       - name: rustup target add x86_64-pc-windows-msvc
         shell: pwsh
@@ -85,6 +87,19 @@ jobs:
         shell: pwsh
         run: scripts/release/Test-ReleaseVersion.ps1 -Tag "v${{ steps.read-version.outputs.version }}" -CargoToml src-tauri/Cargo.toml -TauriConf src-tauri/tauri.conf.json -Changelog CHANGELOG.md -SkipChangelog
 
+      - name: Install the pinned Tauri CLI
+        # Same step as release.yml. Its log line is the proof of which CLI built this run.
+        shell: pwsh
+        run: |
+          npm install -g "@tauri-apps/cli@$env:TAURI_CLI_VERSION"
+          if ($LASTEXITCODE -ne 0) { throw "npm install of the Tauri CLI failed (exit code $LASTEXITCODE)" }
+          $actual = tauri --version
+          Write-Host $actual
+          # Compare the version token only; the name printed before it is not what is pinned.
+          if (("$actual".Trim() -split '\s+')[-1] -cne $env:TAURI_CLI_VERSION) {
+            throw "Expected Tauri CLI $env:TAURI_CLI_VERSION but the CLI on PATH reports '$actual'"
+          }
+
       - name: Build unsigned Tauri bundle (dry run — no release, no updater artifacts)
         # Same tauri-action SHA, same projectPath as release.yml. No `tagName` / `releaseName` /
         # `releaseId` input is set (see evidence #2 above), so the action builds only and never talks
@@ -94,6 +109,7 @@ jobs:
         uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # v1.0.0
         with:
           projectPath: .
+          tauriScript: tauri
           args: '--target x86_64-pc-windows-msvc --config {"bundle":{"createUpdaterArtifacts":false}}'
 
       - name: Verify installer scheme (Test-InstallerScheme.ps1)
@@ -181,14 +197,12 @@ jobs:
 
   dry-run-arm64:
     name: Build unsigned installer (arm64 dry run, experimental, no release)
-    # Wave 11 U3 (docs/plans/W11_PORTABLE_PLAN.md, contract 6): a dry-run rehearsal of release.yml's
-    # experimental arm64 leg, which has never actually run in CI (see that file's `arm64-check` job
-    # comment). This is a separate top-level job, not a matrix entry sharing state with `dry-run`
+    # Wave 11 U3 (docs/plans/W11_PORTABLE_PLAN.md, contract 6): an experimental arm64 build.
+    # release.yml ships no arm64 leg (left out of 0.2.0 until someone can test it on hardware), so
+    # this only shows that the target still bundles. This is a separate top-level job, not a matrix entry sharing state with `dry-run`
     # above -- GitHub Actions does not cancel one independent job because a different independent job
     # fails or is slow, so `continue-on-error: true` here is already enough to keep an arm64 failure
-    # from turning this workflow red or blocking the x64 leg, mirroring what release.yml achieves with
-    # its matrix's `fail-fast: false` + per-leg `continue-on-error: ${{ matrix.experimental }}`
-    # (a arm64 failure there does not cancel or fail the x64 leg either).
+    # from turning this workflow red or blocking the x64 leg.
     # Wave 12 U2 (docs/plans/W12_RELEASE_ASSETS_PLAN.md, contract 7): this leg now also builds a
     # portable zip and checksums, using the same scripts/release/** scripts as the x64 leg above --
     # wave 11 only did that for x64.
@@ -201,7 +215,7 @@ jobs:
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # v1
         with:
-          toolchain: stable
+          toolchain: 1.96.0
 
       - name: rustup target add aarch64-pc-windows-msvc
         shell: pwsh
@@ -217,6 +231,19 @@ jobs:
         shell: pwsh
         run: scripts/release/Test-ReleaseVersion.ps1 -Tag "v${{ steps.read-version.outputs.version }}" -CargoToml src-tauri/Cargo.toml -TauriConf src-tauri/tauri.conf.json -Changelog CHANGELOG.md -SkipChangelog
 
+      - name: Install the pinned Tauri CLI
+        # Same step as release.yml. Its log line is the proof of which CLI built this run.
+        shell: pwsh
+        run: |
+          npm install -g "@tauri-apps/cli@$env:TAURI_CLI_VERSION"
+          if ($LASTEXITCODE -ne 0) { throw "npm install of the Tauri CLI failed (exit code $LASTEXITCODE)" }
+          $actual = tauri --version
+          Write-Host $actual
+          # Compare the version token only; the name printed before it is not what is pinned.
+          if (("$actual".Trim() -split '\s+')[-1] -cne $env:TAURI_CLI_VERSION) {
+            throw "Expected Tauri CLI $env:TAURI_CLI_VERSION but the CLI on PATH reports '$actual'"
+          }
+
       - name: Build unsigned Tauri bundle (dry run -- no release, no updater artifacts)
         # Same pinned tauri-action SHA and same createUpdaterArtifacts=false override as the x64 leg
         # above, plus --target for this leg's triple. See that step's comment for why no
@@ -224,6 +251,7 @@ jobs:
         uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # v1.0.0
         with:
           projectPath: .
+          tauriScript: tauri
           args: '--target aarch64-pc-windows-msvc --config {"bundle":{"createUpdaterArtifacts":false}}'
 
       - name: Verify installer scheme (Test-InstallerScheme.ps1)

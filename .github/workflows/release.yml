@@ -8,34 +8,24 @@ on:
 permissions:
   contents: write
 
+env:
+  # One exact Tauri CLI, the same as release-dryrun.yml, so the tag build uses the bundler and
+  # signer that were rehearsed. It matches the locked `tauri` crate version.
+  TAURI_CLI_VERSION: "2.11.5"
+
 jobs:
   build:
     name: Build ${{ matrix.label }} (${{ matrix.target }})
     runs-on: windows-latest
-    # `experimental: true` (arm64) must not cancel the stable x64 leg if it
-    # fails, and must not block the release on an arm64 failure either.
-    # continue-on-error alone does not stop GitHub Actions' matrix fail-fast
-    # from cancelling sibling jobs, so fail-fast: false is required alongside
-    # it (see U4 notes / GitHub Actions matrix docs).
-    continue-on-error: ${{ matrix.experimental }}
     strategy:
-      fail-fast: false
-      # Both legs read-modify-write the SAME latest.json release asset
-      # (tauri-action merges by platform key — see U4 notes). Running them
-      # concurrently risks a lost update if two jobs read the asset before
-      # either writes it back, so the matrix is serialized.
-      max-parallel: 1
       matrix:
+        # x64 only: ARM64 is left out of 0.2.0 because nobody has tested a build of it on hardware.
+        # If a second leg is added, both legs read-modify-write the same latest.json release asset,
+        # so they need `max-parallel: 1`.
         include:
           - label: x64
             target: x86_64-pc-windows-msvc
-            experimental: false
-          - label: arm64
-            target: aarch64-pc-windows-msvc
-            experimental: true
-    env:
-      TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.LALIN_CAST_TAURI_SIGNING_PRIVATE_KEY }}
-      TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.LALIN_CAST_TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+    # No job-level `env`: the signing key is given only to the two steps that need it.
     steps:
       - name: Checkout tagged source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -50,11 +40,17 @@ jobs:
         shell: pwsh
         run: scripts/release/Test-ReleaseVersion.ps1 -Tag $env:GITHUB_REF_NAME -CargoToml src-tauri/Cargo.toml -TauriConf src-tauri/tauri.conf.json -Changelog CHANGELOG.md
 
+      - name: Guard tag against the head of main (Test-TagCommit.ps1)
+        # The guard above does not look at the commit. An old commit with the same version (such as
+        # the head of release/0.2.0) would pass it and ship without later fixes.
+        shell: pwsh
+        run: scripts/release/Test-TagCommit.ps1
+
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # v1
         with:
-          toolchain: stable
-          components: clippy
+          toolchain: 1.96.0
+          components: clippy, rustfmt
 
       - name: rustup target add ${{ matrix.target }}
         shell: pwsh
@@ -62,24 +58,39 @@ jobs:
 
       - name: Verify updater secret presence
         shell: pwsh
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.LALIN_CAST_TAURI_SIGNING_PRIVATE_KEY }}
         run: |
           if ([string]::IsNullOrWhiteSpace($env:TAURI_SIGNING_PRIVATE_KEY)) {
             throw "LALIN_CAST_TAURI_SIGNING_PRIVATE_KEY is not configured"
           }
           Write-Host "Lalin Cast updater signing secret is present"
 
-      - name: Run Rust checks
-        if: ${{ !matrix.experimental }}
+      # One command per step: a `pwsh` step reports only the last command's exit code, so a failed
+      # test followed by a passing command would leave the step green.
+      - name: node --check injected.js
         shell: pwsh
-        run: |
-          cargo fmt --manifest-path src-tauri/Cargo.toml -- --check
-          cargo test --manifest-path src-tauri/Cargo.toml
-          cargo check --manifest-path src-tauri/Cargo.toml
+        run: node --check src-tauri/injected.js
 
-      - name: Run Rust lint (clippy)
-        if: ${{ !matrix.experimental }}
+      - name: node --test
         shell: pwsh
-        run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+        run: node --test src-tauri/injected.test.js fallback/settings.test.js fallback/setup.test.js fallback/status.test.js fallback/update.test.js
+
+      - name: cargo fmt --check
+        shell: pwsh
+        run: cargo fmt --manifest-path src-tauri/Cargo.toml -- --check
+
+      - name: cargo clippy
+        shell: pwsh
+        run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets --locked -- -D warnings
+
+      - name: cargo test
+        shell: pwsh
+        run: cargo test --manifest-path src-tauri/Cargo.toml --locked
+
+      - name: cargo check
+        shell: pwsh
+        run: cargo check --manifest-path src-tauri/Cargo.toml --locked
 
       - name: (H4 placeholder, disabled) Sign Windows binaries with Authenticode
         if: false
@@ -106,7 +117,7 @@ jobs:
         run: |
           $tag = $env:GITHUB_REF_NAME
           $version = $tag -replace '^v', ''
-          $fallback = "Windows release for Lalin Cast (x64 stable; arm64 experimental). Not Authenticode-signed; verify downloads with the SHA256SUMS files."
+          $fallback = "Windows release for Lalin Cast (x64). Not Authenticode-signed; verify downloads with the SHA256SUMS files."
           $lines = Get-Content -Path CHANGELOG.md
           $headerPattern = '^## \[' + [regex]::Escape($version) + '\]'
           $startIndex = -1
@@ -149,8 +160,21 @@ jobs:
           Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "- Tag: ``$tag``"
           Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "- Commit: ``$commit``"
           Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "- Target: ``${{ matrix.target }}``"
-          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "- Experimental (continue-on-error): ``${{ matrix.experimental }}``"
           Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "- Artifacts: Windows ${{ matrix.label }} NSIS installer (.exe), updater signature (.sig), latest.json"
+
+      - name: Install the pinned Tauri CLI
+        # Without `tauriScript`, tauri-action would run `npm install -g @tauri-apps/cli@v2` and take
+        # whatever 2.x is newest on the day of the tag. No secret is in this step's environment.
+        shell: pwsh
+        run: |
+          npm install -g "@tauri-apps/cli@$env:TAURI_CLI_VERSION"
+          if ($LASTEXITCODE -ne 0) { throw "npm install of the Tauri CLI failed (exit code $LASTEXITCODE)" }
+          $actual = tauri --version
+          Write-Host $actual
+          # Compare the version token only; the name printed before it is not what is pinned.
+          if (("$actual".Trim() -split '\s+')[-1] -cne $env:TAURI_CLI_VERSION) {
+            throw "Expected Tauri CLI $env:TAURI_CLI_VERSION but the CLI on PATH reports '$actual'"
+          }
 
       - name: Build signed Tauri release
         id: tauri-build
@@ -161,6 +185,7 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.LALIN_CAST_TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
           projectPath: .
+          tauriScript: tauri
           args: --target ${{ matrix.target }}
           tagName: v__VERSION__
           releaseName: Lalin Cast v__VERSION__
@@ -172,8 +197,7 @@ jobs:
           # latest.json release asset, if any, merges its `platforms` map
           # into memory, sets only this run's `${os}-${arch}[-bundle]` keys,
           # and re-uploads the merged file — it does not overwrite the whole
-          # file. Both x64 and arm64 legs can safely upload the updater JSON;
-          # `max-parallel: 1` above avoids a lost-update race between them.
+          # file.
           uploadUpdaterJson: true
 
       - name: Locate the signed setup executable
@@ -191,6 +215,13 @@ jobs:
           Write-Host "Installer: $($setupFile.FullName)"
           Add-Content -Path $env:GITHUB_OUTPUT -Value "path=$($setupFile.FullName)"
 
+      - name: Verify the updater signature key (Test-UpdaterSignature.ps1)
+        # Fails if the signing secret belongs to another key pair than the one the app trusts. The
+        # action above has already uploaded to the draft release by now, so a failure here leaves a
+        # bad draft that must be deleted before a retry.
+        shell: pwsh
+        run: scripts/release/Test-UpdaterSignature.ps1 -SignaturePath "${{ steps.find-installer.outputs.path }}.sig" -TauriConf src-tauri/tauri.conf.json
+
       - name: Verify installer scheme (Test-InstallerScheme.ps1)
         # Wave 12 U2 (contract 7, contract 2): the same fail-closed scheme check release-dryrun.yml
         # runs, now also gating a real release -- not just its rehearsal.
@@ -199,8 +230,8 @@ jobs:
 
       - name: Build the portable zip (New-PortableZip.ps1)
         # Wave 12 U2 (contract 7, contract 3): version comes from the guard step's output (already
-        # validated against the pushed tag), arch label from this leg's own matrix.label (x64/arm64,
-        # matching the -Arch x64|arm64 parameter exactly).
+        # validated against the pushed tag), arch label from this leg's own matrix.label (matching
+        # the script's -Arch parameter exactly).
         id: build-portable-zip
         shell: pwsh
         run: scripts/release/New-PortableZip.ps1 -ExePath "src-tauri/target/${{ matrix.target }}/release/lalin-cast.exe" -ReadmePath packaging/portable/README-PORTABLE.txt -OutputDir "${{ runner.temp }}" -Version "${{ steps.guard.outputs.version }}" -Arch "${{ matrix.label }}"
@@ -229,6 +260,7 @@ jobs:
         shell: pwsh
         run: |
           Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value ""
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "- Updater signature key check (Test-UpdaterSignature.ps1): ``pass``"
           Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "- Installer scheme check (Test-InstallerScheme.ps1): ``pass``"
           Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "- Portable zip attached: ``${{ steps.build-portable-zip.outputs.path }}``"
           Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "- Checksums attached: ``Lalin-Cast_${{ steps.guard.outputs.version }}_${{ matrix.label }}_SHA256SUMS.txt``"

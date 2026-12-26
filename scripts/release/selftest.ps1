@@ -1,8 +1,9 @@
 <#
 .SYNOPSIS
     Wave 12 U1 (docs/plans/W12_RELEASE_ASSETS_PLAN.md, contract 6) -- exercises every pass and fail
-    case for the five scripts in this directory against the fixtures in scripts/release/fixtures/,
-    using only throwaway temp files (never touching the real repo files or a real `gh`/network call).
+    case for the seven scripts in this directory against the fixtures in scripts/release/fixtures/,
+    using only throwaway temp files and git repositories (never touching the real repo files or a real
+    `gh`/network call).
 
     Exit 0 when every case behaves as expected (including every "must throw" case genuinely
     throwing). Exit 1 with a summary of what failed otherwise. CI runs this as a blocking job
@@ -38,7 +39,9 @@ function Invoke-SelfTestCase {
 function Assert-Throws {
     param(
         [Parameter(Mandatory = $true)][scriptblock]$Body,
-        [string]$Because = 'expected a throw but none occurred'
+        [string]$Because = 'expected a throw but none occurred',
+        # When given, the error must also match this, so a case cannot pass for the wrong reason.
+        [string]$MessagePattern
     )
     $threw = $false
     try {
@@ -46,6 +49,9 @@ function Assert-Throws {
     }
     catch {
         $threw = $true
+        if ($MessagePattern -and $_.Exception.Message -notmatch $MessagePattern) {
+            throw "threw, but '$($_.Exception.Message)' does not match '$MessagePattern'"
+        }
     }
     if (-not $threw) {
         throw $Because
@@ -251,6 +257,58 @@ try {
 
     Invoke-SelfTestCase 'Publish-ReleaseAssets: missing file fails even under -WhatIf' {
         Assert-Throws { & $scriptPublish -Tag 'v0.1.0' -Files @($fileA, (Join-Path $work 'nope.txt')) -WhatIf }
+    }
+
+    # ---------------------------------------------------------------------
+    # Test-TagCommit.ps1
+    # ---------------------------------------------------------------------
+    $scriptTagCommit = Join-Path $root 'Test-TagCommit.ps1'
+    $originRepo = Join-Path $work 'tag-origin'
+    $cloneRepo = Join-Path $work 'tag-clone'
+
+    function Invoke-TestGit {
+        & git -c user.name=selftest -c user.email=selftest@example.invalid -c commit.gpgsign=false -c init.defaultBranch=main @args
+        if ($LASTEXITCODE -ne 0) {
+            throw "git $($args -join ' ') failed with exit code $LASTEXITCODE"
+        }
+    }
+
+    Invoke-SelfTestCase 'Test-TagCommit: HEAD equal to the head of main passes' {
+        Invoke-TestGit init --quiet $originRepo
+        Invoke-TestGit -C $originRepo commit --quiet --allow-empty -m first
+        Invoke-TestGit clone --quiet $originRepo $cloneRepo
+        & $scriptTagCommit -RepoPath $cloneRepo
+    }
+
+    Invoke-SelfTestCase 'Test-TagCommit: an older commit fails once main has moved on' {
+        Invoke-TestGit -C $originRepo commit --quiet --allow-empty -m second
+        Assert-Throws { & $scriptTagCommit -RepoPath $cloneRepo } -MessagePattern 'is not the head of'
+    }
+
+    Invoke-SelfTestCase 'Test-TagCommit: a failed fetch fails closed' {
+        Assert-Throws { & $scriptTagCommit -RepoPath $cloneRepo -Branch 'no-such-branch' } -MessagePattern 'git fetch of'
+    }
+
+    # ---------------------------------------------------------------------
+    # Test-UpdaterSignature.ps1 (synthetic fixtures: filler bytes, no real key)
+    # ---------------------------------------------------------------------
+    $scriptSignature = Join-Path $root 'Test-UpdaterSignature.ps1'
+    $signatureConf = Join-Path $fixtures 'signature/tauri.conf.json'
+
+    Invoke-SelfTestCase 'Test-UpdaterSignature: signature from the pinned key passes' {
+        & $scriptSignature -SignaturePath (Join-Path $fixtures 'signature/good.sig') -TauriConf $signatureConf
+    }
+
+    Invoke-SelfTestCase 'Test-UpdaterSignature: signature from another key fails' {
+        Assert-Throws { & $scriptSignature -SignaturePath (Join-Path $fixtures 'signature/wrong-key.sig') -TauriConf $signatureConf } -MessagePattern 'key id mismatch'
+    }
+
+    Invoke-SelfTestCase 'Test-UpdaterSignature: a malformed signature file fails' {
+        Assert-Throws { & $scriptSignature -SignaturePath $fileA -TauriConf $signatureConf } -MessagePattern 'not a base64 minisign box'
+    }
+
+    Invoke-SelfTestCase 'Test-UpdaterSignature: a missing signature file fails' {
+        Assert-Throws { & $scriptSignature -SignaturePath (Join-Path $work 'no.sig') -TauriConf $signatureConf } -MessagePattern 'Signature file not found'
     }
 }
 finally {
