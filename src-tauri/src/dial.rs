@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream, UdpSocket};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -30,6 +30,31 @@ const MAX_BODY_BYTES: usize = 102_400;
 const RESPONSE_WAIT: Duration = Duration::from_secs(5);
 const SUPERVISOR_POLL: Duration = Duration::from_secs(1);
 const REBIND_DELAY: Duration = Duration::from_secs(2);
+/// Limits for the HTTP side. A struct (carried by [`RuntimeState`]) so tests
+/// can use short ones.
+#[derive(Clone, Copy)]
+struct HttpLimits {
+    /// Time for the whole request to arrive, not for each read.
+    read: Duration,
+    /// Time for the whole exchange. Covers `read` plus [`RESPONSE_WAIT`] and
+    /// leaves the rest for writing the reply, so a slow request never eats
+    /// into the page's time to answer.
+    total: Duration,
+    /// Requests served at once; one more gets a 503. Each one holds a thread
+    /// for up to `total`, so this bounds what one LAN device can use up.
+    concurrent: usize,
+}
+
+const HTTP_LIMITS: HttpLimits = HttpLimits {
+    read: Duration::from_secs(5),
+    total: Duration::from_secs(12),
+    concurrent: 16,
+};
+/// Winsock errors that describe one peer or one packet, not the listening
+/// socket (see [`is_peer_error`]).
+const WSAEMSGSIZE: i32 = 10040;
+const WSAENETRESET: i32 = 10052;
+const WSAECONNRESET: i32 = 10054;
 /// Shared by the SSDP `SERVER` header and (informally) the DIAL `APP_AGENT`
 /// identity; see the H0 constants table.
 const APP_AGENT: &str = concat!("Windows/10 UPnP/1.0 LalinCast/", env!("CARGO_PKG_VERSION"));
@@ -361,6 +386,7 @@ struct RuntimeState {
     stop: Arc<AtomicBool>,
     failure_tx: Sender<ListenerFailure>,
     generation_id: u64,
+    limits: HttpLimits,
 }
 
 #[tauri::command]
@@ -602,6 +628,7 @@ fn start_generation(
         stop: stop.clone(),
         failure_tx: failure_tx.clone(),
         generation_id,
+        limits: HTTP_LIMITS,
     };
     let request_app = runtime.app.clone();
     let emit_request: RequestEmitter = Arc::new(move |request: &DialRequest| {
@@ -624,6 +651,7 @@ fn start_generation(
         stop: stop.clone(),
         failure_tx,
         generation_id,
+        limits: HTTP_LIMITS,
     };
     let ssdp_app = runtime.app.clone();
     let ssdp_log = move |message: &str| log::error(&ssdp_app, "dial", message);
@@ -702,24 +730,68 @@ fn route(method: &str, path: &str) -> Route {
 /// over real sockets without a Tauri app.
 type RequestEmitter = Arc<dyn Fn(&DialRequest) -> bool + Send + Sync>;
 
+/// Whether a listener error was caused by a single peer, so the listener
+/// itself still works and must keep going. Windows reports a UDP reply that
+/// reached a closed port as 10054 (or 10052) on the *next* receive, a
+/// datagram larger than the buffer as 10040, and a TCP client that gave up
+/// before it was accepted as 10054.
+fn is_peer_error(error: &io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(WSAEMSGSIZE | WSAENETRESET | WSAECONNRESET)
+    )
+}
+
+/// One of the [`HttpLimits::concurrent`] places, given back on drop.
+struct RequestSlot(Arc<AtomicUsize>);
+
+impl RequestSlot {
+    /// Only the accept loop takes slots, so the check and the increment
+    /// cannot race with another taker.
+    fn take(active: &Arc<AtomicUsize>, limit: usize) -> Option<Self> {
+        if active.load(Ordering::Acquire) >= limit {
+            return None;
+        }
+        active.fetch_add(1, Ordering::AcqRel);
+        Some(Self(active.clone()))
+    }
+}
+
+impl Drop for RequestSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 fn run_http(
     listener: TcpListener,
     emit_request: RequestEmitter,
     log_error: impl Fn(&str),
     state: RuntimeState,
 ) {
+    let active = Arc::new(AtomicUsize::new(0));
     while !state.stop.load(Ordering::Relaxed) {
         match listener.accept() {
             Ok((mut stream, _)) => {
+                let Some(slot) = RequestSlot::take(&active, state.limits.concurrent) else {
+                    // Still non-blocking here (inherited from the listener),
+                    // so this cannot hold up the accept loop.
+                    write_empty_response(&mut stream, 503, Instant::now() + state.limits.total);
+                    continue;
+                };
                 let emit_request = emit_request.clone();
                 let state = state.clone();
                 let _ = thread::Builder::new()
                     .name("lalin-dial-http-request".to_owned())
-                    .spawn(move || handle_http(&mut stream, &emit_request, &state));
+                    .spawn(move || {
+                        let _slot = slot;
+                        handle_http(&mut stream, &emit_request, &state);
+                    });
             }
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(50));
             }
+            Err(error) if is_peer_error(&error) => {}
             Err(error) => {
                 log_error(&format!("Lalin Cast: DIAL HTTP accept failed: {error}"));
                 let _ = state.failure_tx.send(ListenerFailure {
@@ -734,15 +806,22 @@ fn run_http(
 }
 
 fn handle_http(stream: &mut TcpStream, emit_request: &RequestEmitter, state: &RuntimeState) {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-    let request = match read_http_request(stream) {
+    let started = Instant::now();
+    let deadline = started + state.limits.total;
+    // On Windows an accepted socket inherits the listener's non-blocking
+    // mode, in which timeouts are ignored and a read fails at once when the
+    // next packet has not arrived yet.
+    if stream.set_nonblocking(false).is_err() {
+        return;
+    }
+    let request = match read_http_request(stream, started + state.limits.read) {
         Ok(request) => request,
         Err(HttpReadError::TooLarge) => {
-            write_empty_response(stream, 413);
+            write_empty_response(stream, 413, deadline);
             return;
         }
         Err(HttpReadError::Invalid) => {
-            write_empty_response(stream, 400);
+            write_empty_response(stream, 400, deadline);
             return;
         }
     };
@@ -758,7 +837,7 @@ fn handle_http(stream: &mut TcpStream, emit_request: &RequestEmitter, state: &Ru
                 ),
                 ("Application-URL".to_owned(), application_url),
             ];
-            write_response(stream, 200, &headers, body.as_bytes());
+            write_response(stream, 200, &headers, body.as_bytes(), deadline);
         }
         Route::AppsProxy => {
             let request_id = Uuid::new_v4().to_string();
@@ -770,23 +849,27 @@ fn handle_http(stream: &mut TcpStream, emit_request: &RequestEmitter, state: &Ru
                 host: format!("{}:{}", state.info.host, state.info.port),
             };
             if !reserve_response(&state.responses, &request_id) {
-                write_empty_response(stream, 503);
+                write_empty_response(stream, 503, deadline);
                 return;
             }
             if !emit_request(&dial_request) {
                 release_response(&state.responses, &request_id);
-                write_empty_response(stream, 503);
+                write_empty_response(stream, 503, deadline);
                 return;
             }
 
             match wait_for_response(&state.responses, &request_id) {
-                Some(response) => {
-                    write_response(stream, response.status, &response.headers, &response.body)
-                }
-                None => write_empty_response(stream, 504),
+                Some(response) => write_response(
+                    stream,
+                    response.status,
+                    &response.headers,
+                    &response.body,
+                    deadline,
+                ),
+                None => write_empty_response(stream, 504, deadline),
             }
         }
-        Route::NotFound => write_empty_response(stream, 404),
+        Route::NotFound => write_empty_response(stream, 404, deadline),
     }
 }
 
@@ -805,6 +888,7 @@ fn run_ssdp(socket: UdpSocket, log_error: impl Fn(&str), state: RuntimeState) {
                     error.kind(),
                     io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
                 ) => {}
+            Err(error) if is_peer_error(&error) => {}
             Err(error) => {
                 log_error(&format!("Lalin Cast: DIAL SSDP receive failed: {error}"));
                 let _ = state.failure_tx.send(ListenerFailure {
@@ -932,13 +1016,41 @@ pub(crate) fn load_friendly_name(app: &AppHandle) -> String {
         .unwrap_or_else(|| DEFAULT_FRIENDLY_NAME.to_owned())
 }
 
-fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, HttpReadError> {
+/// Time left until `deadline`, or a `TimedOut` error once it has passed (a
+/// zero socket timeout is not allowed).
+fn time_left(deadline: Instant) -> io::Result<Duration> {
+    deadline
+        .checked_duration_since(Instant::now())
+        .filter(|left| !left.is_zero())
+        .ok_or_else(|| io::ErrorKind::TimedOut.into())
+}
+
+fn read_before(stream: &mut TcpStream, chunk: &mut [u8], deadline: Instant) -> io::Result<usize> {
+    stream.set_read_timeout(Some(time_left(deadline)?))?;
+    stream.read(chunk)
+}
+
+/// `write_all` with one deadline for the whole buffer instead of a timeout
+/// that starts again on every partial write.
+fn write_all_before(stream: &mut TcpStream, mut data: &[u8], deadline: Instant) -> io::Result<()> {
+    while !data.is_empty() {
+        stream.set_write_timeout(Some(time_left(deadline)?))?;
+        match stream.write(data)? {
+            0 => return Err(io::ErrorKind::WriteZero.into()),
+            written => data = &data[written..],
+        }
+    }
+    Ok(())
+}
+
+fn read_http_request(
+    stream: &mut TcpStream,
+    deadline: Instant,
+) -> Result<HttpRequest, HttpReadError> {
     let mut buffer = Vec::with_capacity(4096);
     let header_end = loop {
         let mut chunk = [0_u8; 4096];
-        let read = stream
-            .read(&mut chunk)
-            .map_err(|_| HttpReadError::Invalid)?;
+        let read = read_before(stream, &mut chunk, deadline).map_err(|_| HttpReadError::Invalid)?;
         if read == 0 {
             return Err(HttpReadError::Invalid);
         }
@@ -988,9 +1100,7 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, HttpReadErro
     }
     while buffer.len() < header_end + content_length {
         let mut chunk = [0_u8; 4096];
-        let read = stream
-            .read(&mut chunk)
-            .map_err(|_| HttpReadError::Invalid)?;
+        let read = read_before(stream, &mut chunk, deadline).map_err(|_| HttpReadError::Invalid)?;
         if read == 0 {
             return Err(HttpReadError::Invalid);
         }
@@ -1029,11 +1139,17 @@ fn wait_for_response(store: &ResponseStore, request_id: &str) -> Option<PendingR
     }
 }
 
-fn write_empty_response(stream: &mut TcpStream, status: u16) {
-    write_response(stream, status, &[], b"");
+fn write_empty_response(stream: &mut TcpStream, status: u16, deadline: Instant) {
+    write_response(stream, status, &[], b"", deadline);
 }
 
-fn write_response(stream: &mut TcpStream, status: u16, headers: &[(String, String)], body: &[u8]) {
+fn write_response(
+    stream: &mut TcpStream,
+    status: u16,
+    headers: &[(String, String)],
+    body: &[u8],
+    deadline: Instant,
+) {
     let reason = match status {
         200 => "OK",
         400 => "Bad Request",
@@ -1054,8 +1170,9 @@ fn write_response(stream: &mut TcpStream, status: u16, headers: &[(String, Strin
         response.push_str("\r\n");
     }
     response.push_str("\r\n");
-    let _ = stream.write_all(response.as_bytes());
-    let _ = stream.write_all(body);
+    if write_all_before(stream, response.as_bytes(), deadline).is_ok() {
+        let _ = write_all_before(stream, body, deadline);
+    }
 }
 
 fn local_ipv4() -> io::Result<Ipv4Addr> {
@@ -1066,9 +1183,15 @@ fn local_ipv4() -> io::Result<Ipv4Addr> {
 
 /// Decides whether the address Windows picked can be advertised to phones.
 /// Kept separate from [`local_ipv4`] so it can be tested without depending
-/// on this machine's routes.
+/// on this machine's routes. Refuses loopback (what Windows picks when no
+/// network is up) and link-local (an adapter that got no DHCP lease): the
+/// supervisor then reports "no LAN address" and keeps retrying, instead of
+/// "ready" at an address no phone can reach.
 fn lan_address(address: IpAddr) -> io::Result<Ipv4Addr> {
     match address {
+        IpAddr::V4(address) if address.is_loopback() || address.is_link_local() => Err(
+            io::Error::new(io::ErrorKind::AddrNotAvailable, "no LAN address"),
+        ),
         IpAddr::V4(address) => Ok(address),
         IpAddr::V6(_) => Err(io::Error::new(
             io::ErrorKind::AddrNotAvailable,
@@ -1139,13 +1262,18 @@ mod tests {
         fulfill_response, release_response, reserve_response, wait_for_response, PendingResponse,
         ResponseStore,
     };
+    use super::{
+        handle_http, is_peer_error, lan_address, run_http, run_ssdp, write_all_before, HttpLimits,
+        ListenerFailure, RequestEmitter, HTTP_LIMITS,
+    };
     use std::collections::HashMap;
-    use std::io::Write;
-    use std::net::{Ipv4Addr, TcpListener, TcpStream};
+    use std::io::{self, Read, Write};
+    use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc;
     use std::sync::{Arc, Condvar, Mutex};
     use std::thread;
+    use std::time::{Duration, Instant};
 
     fn empty_store() -> ResponseStore {
         Arc::new((Mutex::new(HashMap::new()), Condvar::new()))
@@ -1242,6 +1370,7 @@ mod tests {
             stop: Arc::new(AtomicBool::new(false)),
             failure_tx: mpsc::channel().0,
             generation_id: 1,
+            limits: HTTP_LIMITS,
         }
     }
 
@@ -1262,10 +1391,8 @@ mod tests {
         });
 
         let (mut server_stream, _) = listener.accept().expect("accept test connection");
-        server_stream
-            .set_read_timeout(Some(std::time::Duration::from_millis(500)))
-            .expect("set test read timeout");
-        let result = read_http_request(&mut server_stream);
+        let deadline = Instant::now() + Duration::from_millis(500);
+        let result = read_http_request(&mut server_stream, deadline);
         let _ = client.join();
         result
     }
@@ -1447,9 +1574,9 @@ mod tests {
     fn rejects_a_header_that_never_reaches_the_blank_line_terminator_and_times_out() {
         // Unlike `rejects_an_incomplete_request_that_closes_before_the_header_ends`
         // (an early close), this keeps the connection open with a single
-        // CRLF and no blank-line terminator, so the server's read timeout
-        // — not EOF — is what ends the read. The server's read timeout is
-        // set to an already-elapsed duration (1ms) so the blocking read on
+        // CRLF and no blank-line terminator, so the server's read deadline
+        // — not EOF — is what ends the read. The server's deadline is
+        // almost elapsed already (1ms) so the blocking read on
         // its side costs ~1ms instead of really waiting; the client thread
         // never sleeps, it just blocks on a channel until the server's read
         // has returned, so no real wait happens on either side.
@@ -1464,10 +1591,8 @@ mod tests {
             let _ = done_rx.recv();
         });
         let (mut server_stream, _) = listener.accept().expect("accept test connection");
-        server_stream
-            .set_read_timeout(Some(std::time::Duration::from_millis(1)))
-            .expect("set test read timeout");
-        let result = read_http_request(&mut server_stream);
+        let deadline = Instant::now() + Duration::from_millis(1);
+        let result = read_http_request(&mut server_stream, deadline);
         let _ = done_tx.send(());
         let _ = client.join();
         assert!(matches!(result, Err(HttpReadError::Invalid)));
@@ -1742,5 +1867,254 @@ mod tests {
         assert!(
             device_description(&second).contains("<friendlyName>Bedroom Lalin Cast</friendlyName>")
         );
+    }
+
+    // -- Real-socket tests of the listener functions (loopback only) --
+
+    fn short_limits() -> HttpLimits {
+        HttpLimits {
+            read: Duration::from_millis(300),
+            ..HTTP_LIMITS
+        }
+    }
+
+    /// Runs the real `run_http` on a non-blocking loopback listener, set up
+    /// the way `start_generation` does it, until dropped.
+    struct HttpServer {
+        addr: SocketAddr,
+        stop: Arc<AtomicBool>,
+        thread: Option<thread::JoinHandle<()>>,
+        failures: mpsc::Receiver<ListenerFailure>,
+    }
+
+    impl HttpServer {
+        fn start(emit_request: RequestEmitter, mut state: RuntimeState) -> Self {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind test listener");
+            listener.set_nonblocking(true).expect("nonblocking");
+            let addr = listener.local_addr().expect("listener address");
+            let (failure_tx, failures) = mpsc::channel();
+            state.failure_tx = failure_tx;
+            let stop = state.stop.clone();
+            let thread = thread::spawn(move || run_http(listener, emit_request, |_| {}, state));
+            Self {
+                addr,
+                stop,
+                thread: Some(thread),
+                failures,
+            }
+        }
+
+        fn connect(&self) -> TcpStream {
+            let stream = TcpStream::connect(self.addr).expect("connect test client");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .expect("client read timeout");
+            stream
+        }
+    }
+
+    impl Drop for HttpServer {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+
+    fn read_reply(stream: &mut TcpStream) -> String {
+        let mut reply = Vec::new();
+        let _ = stream.read_to_end(&mut reply);
+        String::from_utf8_lossy(&reply).into_owned()
+    }
+
+    fn no_page() -> RequestEmitter {
+        Arc::new(|_| false)
+    }
+
+    #[test]
+    fn slow_two_part_request_is_accepted() {
+        // Regression: on Windows an accepted socket inherits the listener's
+        // non-blocking mode, so a read before the next packet arrived failed
+        // at once and the phone got a 400.
+        let state = state();
+        let store = state.responses.clone();
+        let (body_tx, body_rx) = mpsc::channel();
+        let server = HttpServer::start(
+            Arc::new(move |request| {
+                let _ = body_tx.send(request.body.clone());
+                fulfill_response(&store, &request.request_id, ok_response("launched")).is_ok()
+            }),
+            state,
+        );
+
+        let mut client = server.connect();
+        thread::sleep(Duration::from_millis(200));
+        let _ = client.write_all(b"POST /apps/YouTube HTTP/1.1\r\nContent-Length: 5\r\n\r\n");
+        thread::sleep(Duration::from_millis(200));
+        let _ = client.write_all(b"hello");
+
+        let reply = read_reply(&mut client);
+        assert!(reply.starts_with("HTTP/1.1 200 OK\r\n"), "got: {reply:?}");
+        assert!(reply.ends_with("launched"), "got: {reply:?}");
+        assert_eq!(body_rx.try_recv().as_deref(), Ok("hello"));
+    }
+
+    #[test]
+    fn request_deadline_is_enforced() {
+        // One byte every 50 ms keeps every single read short, so only a
+        // deadline over the whole request can end this one.
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind test listener");
+        let addr = listener.local_addr().expect("listener address");
+        let client = thread::spawn(move || {
+            let mut stream = TcpStream::connect(addr).expect("connect test client");
+            for _ in 0..60 {
+                if stream.write_all(b"G").is_err() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+        });
+        let (mut stream, _) = listener.accept().expect("accept test connection");
+        let mut state = state();
+        state.limits = short_limits();
+
+        let started = Instant::now();
+        handle_http(&mut stream, &no_page(), &state);
+        let elapsed = started.elapsed();
+        drop(stream);
+        let _ = client.join();
+        assert!(
+            elapsed < Duration::from_millis(1500),
+            "a trickled request was held for {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn a_reply_to_a_client_that_never_reads_is_given_up_at_the_deadline() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind test listener");
+        let client = TcpStream::connect(listener.local_addr().unwrap()).expect("connect");
+        let (mut stream, _) = listener.accept().expect("accept test connection");
+        // Many chunks, because Windows takes one write of any size into an
+        // empty send buffer; only a full buffer makes a write block.
+        let chunk = [0_u8; 64 * 1024];
+        let started = Instant::now();
+        let deadline = started + Duration::from_millis(500);
+        while write_all_before(&mut stream, &chunk, deadline).is_ok() {}
+        assert!(started.elapsed() < Duration::from_secs(3));
+        drop(client);
+    }
+
+    #[test]
+    fn the_total_limit_leaves_time_to_write_after_the_slowest_request() {
+        assert!(HTTP_LIMITS.total > HTTP_LIMITS.read + super::RESPONSE_WAIT);
+    }
+
+    #[test]
+    fn only_errors_caused_by_one_peer_are_skipped() {
+        for code in [10040, 10052, 10054] {
+            assert!(is_peer_error(&io::Error::from_raw_os_error(code)));
+        }
+        // WSAENETDOWN and WSAENOTSOCK: the listener really is gone.
+        for code in [10050, 10038] {
+            assert!(!is_peer_error(&io::Error::from_raw_os_error(code)));
+        }
+    }
+
+    #[test]
+    fn requests_over_the_concurrency_cap_get_503_and_slots_are_reused() {
+        let mut state = state();
+        state.limits.concurrent = 2;
+        let server = HttpServer::start(no_page(), state);
+        let idle = [server.connect(), server.connect()];
+
+        let reply = read_reply(&mut server.connect());
+        assert!(reply.starts_with("HTTP/1.1 503 "), "got: {reply:?}");
+
+        drop(idle);
+        let give_up = Instant::now() + Duration::from_secs(3);
+        loop {
+            let mut client = server.connect();
+            let _ = client.write_all(b"GET / HTTP/1.1\r\n\r\n");
+            let reply = read_reply(&mut client);
+            if reply.starts_with("HTTP/1.1 200 OK") {
+                break;
+            }
+            assert!(Instant::now() < give_up, "slots never freed: {reply:?}");
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert!(server.failures.try_recv().is_err());
+    }
+
+    const M_SEARCH: &[u8] =
+        b"M-SEARCH * HTTP/1.1\r\nMAN: \"ssdp:discover\"\r\nST: ssdp:all\r\n\r\n";
+
+    /// Runs the real `run_ssdp` on a loopback socket after `disturb` has
+    /// queued its datagrams, then checks that a normal search is answered
+    /// and that no listener failure was reported.
+    fn assert_ssdp_survives(disturb: impl FnOnce(SocketAddr)) {
+        let socket = UdpSocket::bind(("127.0.0.1", 0)).expect("bind test ssdp socket");
+        socket
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .expect("ssdp read timeout");
+        let addr = socket.local_addr().expect("ssdp address");
+        disturb(addr);
+
+        let (failure_tx, failure_rx) = mpsc::channel();
+        let mut state = state();
+        state.failure_tx = failure_tx;
+        let stop = state.stop.clone();
+        let ssdp = thread::spawn(move || run_ssdp(socket, |_| {}, state));
+        thread::sleep(Duration::from_millis(200));
+
+        let phone = UdpSocket::bind(("127.0.0.1", 0)).expect("bind test phone");
+        phone
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("phone read timeout");
+        phone.send_to(M_SEARCH, addr).expect("send search");
+        let mut reply = [0_u8; 2048];
+        let received = phone.recv_from(&mut reply).map(|(size, _)| size);
+        stop.store(true, Ordering::Relaxed);
+        let _ = ssdp.join();
+
+        let failure = failure_rx.try_recv().ok().map(|failure| failure.message);
+        assert_eq!(failure, None, "the listener gave up");
+        let size = received.expect("the search should be answered");
+        assert!(reply[..size].starts_with(b"HTTP/1.1 200 OK"));
+    }
+
+    #[test]
+    fn ssdp_survives_connection_reset() {
+        // The searching socket is already closed when the reply is sent, so
+        // Windows reports error 10054 on the listener's next receive.
+        assert_ssdp_survives(|addr| {
+            let gone = UdpSocket::bind(("127.0.0.1", 0)).expect("bind closing phone");
+            gone.send_to(M_SEARCH, addr).expect("send search");
+        });
+    }
+
+    #[test]
+    fn ssdp_survives_an_oversized_datagram() {
+        // Larger than the receive buffer: error 10040 on Windows.
+        assert_ssdp_survives(|addr| {
+            let sender = UdpSocket::bind(("127.0.0.1", 0)).expect("bind sender");
+            sender
+                .send_to(&[b'A'; 20 * 1024], addr)
+                .expect("send oversized datagram");
+        });
+    }
+
+    #[test]
+    fn loopback_address_is_rejected() {
+        for refused in ["127.0.0.1", "127.8.9.1", "169.254.10.20"] {
+            assert!(
+                lan_address(refused.parse().unwrap()).is_err(),
+                "{refused} should be refused"
+            );
+        }
+        for accepted in ["192.168.1.5", "10.0.0.7", "172.16.3.4"] {
+            let address: Ipv4Addr = accepted.parse().unwrap();
+            assert_eq!(lan_address(address.into()).unwrap(), address);
+        }
     }
 }
